@@ -1,0 +1,33 @@
+# 配置文件（包含敏感信息）
+config.json
+data.json
+
+# 运行时生成的文件
+failed_cases_*.json
+temp_config.json
+temp_data.json
+
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Electron
+dist/
+out/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 日志
+*.log
+
+# 系统文件
+.DS_Store
+Thumbs.db
