@@ -23,7 +23,8 @@ function createWindow() {
     autoHideMenuBar: true
   });
 
-  mainWindow.loadFile('index.html');
+  // 加载工具选择页面
+  mainWindow.loadFile('tool-selection.html');
 
   // 开发模式打开开发者工具
   if (process.argv.includes('--dev')) {
@@ -46,6 +47,8 @@ app.on('window-all-closed', () => {
     app.quit();
   }
 });
+
+// ==================== LXP 相关处理 ====================
 
 // 选择 Excel 文件
 ipcMain.handle('select-excel-file', async () => {
@@ -216,5 +219,182 @@ ipcMain.handle('start-processing', async (event, options) => {
     };
   }
 });
+
+// ==================== iCodent 相关处理 ====================
+
+// 选择文件夹
+ipcMain.handle('select-folder', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory']
+  });
+
+  if (result.canceled) {
+    return { canceled: true };
+  }
+
+  const folderPath = result.filePaths[0];
+  
+  try {
+    // 读取文件夹中的所有文件
+    const files = await fs.readdir(folderPath);
+    
+    // 过滤出图片文件，并提取订单号
+    // 支持两种命名格式：订单号.jpg 和 订单号-1.jpg
+    const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.pdf', '.zip'];
+    const fileList = [];
+    
+    for (const file of files) {
+      const ext = path.extname(file).toLowerCase();
+      if (imageExtensions.includes(ext)) {
+        const baseName = path.basename(file, ext);
+        const fullPath = path.join(folderPath, file);
+        
+        // 提取订单号：支持 "订单号" 或 "订单号-数字" 格式
+        let orderNumber = baseName;
+        const match = baseName.match(/^(.+)-\d+$/);
+        if (match) {
+          orderNumber = match[1]; // 提取订单号部分（去除 -数字）
+        }
+        
+        fileList.push({
+          orderNumber: orderNumber,
+          fileName: file,
+          filePath: fullPath
+        });
+      }
+    }
+    
+    return {
+      canceled: false,
+      folderPath: folderPath,
+      files: fileList
+    };
+  } catch (error) {
+    return {
+      canceled: false,
+      folderPath: folderPath,
+      files: [],
+      error: error.message
+    };
+  }
+});
+
+// 解析 iCodent Excel 文件（只有一列订单号）
+ipcMain.handle('parse-icodent-excel', async (event, filePath) => {
+  try {
+    const workbook = xlsx.readFile(filePath);
+    const sheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[sheetName];
+    
+    // 转换为 JSON
+    const data = xlsx.utils.sheet_to_json(worksheet, { 
+      header: 1, // 使用数组格式，不使用表头
+      raw: false,
+      defval: ''
+    });
+
+    // 提取所有非空的订单号
+    const orders = [];
+    const orderSet = new Set();
+    
+    data.forEach((row, index) => {
+      if (!row || row.length === 0) return;
+      
+      // 取第一列作为订单号
+      const orderNumber = String(row[0] || '').trim();
+      
+      if (orderNumber && !orderSet.has(orderNumber)) {
+        orders.push(orderNumber);
+        orderSet.add(orderNumber);
+      }
+    });
+
+    if (orders.length === 0) {
+      return {
+        success: false,
+        error: 'Excel 文件中没有找到订单号'
+      };
+    }
+
+    return {
+      success: true,
+      orders: orders,
+      totalCount: orders.length
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: `解析文件失败: ${error.message}`
+    };
+  }
+});
+
+// 开始 iCodent 处理
+ipcMain.handle('start-icodent-processing', async (event, options) => {
+  const { config, orders } = options;
+  
+  try {
+    event.sender.send('icodent-log', {
+      type: 'info',
+      message: '========== 开始执行 iCodent 自动化处理 =========='
+    });
+
+    // 导入 iCodent 自动化逻辑
+    const { ICodentAutomation, Logger } = require('./icodent-automation.cjs');
+    
+    // 设置日志回调
+    Logger.setCallback((type, message) => {
+      event.sender.send('icodent-log', { type, message });
+    });
+    
+    // 构建订单数据：每个订单可能有多个文件
+    const ordersData = {
+      orders: orders.map(order => ({
+        orderNumber: order.orderNumber,
+        files: order.files // 文件路径数组
+      }))
+    };
+    
+    // 创建自动化实例
+    const automation = new ICodentAutomation(config, ordersData);
+    
+    // 设置进度回调
+    automation.setProgressCallback((progressData) => {
+      event.sender.send('icodent-progress', progressData);
+    });
+    
+    // 执行自动化流程
+    const result = await automation.run();
+    
+    event.sender.send('icodent-log', {
+      type: 'success',
+      message: '✓ 处理完成！'
+    });
+    
+    return {
+      success: true,
+      successCount: result.success.length,
+      failedCases: result.failed.map(f => ({
+        orderNumber: f.orderNumber,
+        error: f.error
+      }))
+    };
+
+  } catch (error) {
+    event.sender.send('icodent-log', {
+      type: 'error',
+      message: `处理失败: ${error.message}`
+    });
+    
+    console.error('详细错误:', error);
+    
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+});
+
+// 
 
 // 注: 不再使用 config.json，配置改为由前端 localStorage 管理

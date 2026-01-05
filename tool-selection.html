@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>自动化工具选择</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 900px;
+      width: 100%;
+    }
+
+    h1 {
+      color: white;
+      text-align: center;
+      margin-bottom: 50px;
+      font-size: 36px;
+      text-shadow: 0 2px 4px rgba(0,0,0,0.2);
+    }
+
+    .tools-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 30px;
+    }
+
+    .tool-card {
+      background: rgba(255, 255, 255, 0.95);
+      border-radius: 16px;
+      padding: 40px 30px;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
+      cursor: pointer;
+      transition: all 0.3s;
+      text-align: center;
+    }
+
+    .tool-card:hover {
+      transform: translateY(-8px);
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.2);
+    }
+
+    .tool-icon {
+      font-size: 64px;
+      margin-bottom: 20px;
+    }
+
+    .tool-title {
+      font-size: 24px;
+      font-weight: 600;
+      color: #333;
+      margin-bottom: 12px;
+    }
+
+    .tool-description {
+      font-size: 14px;
+      color: #666;
+      line-height: 1.6;
+    }
+
+    .tool-card.lxp {
+      border-top: 4px solid #667eea;
+    }
+
+    .tool-card.icodent {
+      border-top: 4px solid #764ba2;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>🚀 自动化工具集</h1>
+    
+    <div class="tools-grid">
+      <div class="tool-card lxp" onclick="selectTool('lxp')">
+        <div class="tool-icon">📦</div>
+        <div class="tool-title">LXP 自动化工具</div>
+        <div class="tool-description">
+          自动化处理 LXP 系统的入库和出库操作，支持批量处理订单
+        </div>
+      </div>
+
+      <div class="tool-card icodent" onclick="selectTool('icodent')">
+        <div class="tool-icon">🦷</div>
+        <div class="tool-title">iCodent 自动化工具</div>
+        <div class="tool-description">
+          自动化上传文件到 iCodent 系统并标记订单为完成状态
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function selectTool(tool) {
+      if (tool === 'lxp') {
+        window.location.href = 'index.html';
+      } else if (tool === 'icodent') {
+        window.location.href = 'icodent.html';
+      }
+    }
+  </script>
+</body>
+</html>

@@ -28,12 +28,33 @@
       flex-direction: column;
     }
 
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 30px;
+    }
+
     h1 {
       color: white;
-      text-align: center;
-      margin-bottom: 30px;
       font-size: 32px;
       text-shadow: 0 2px 4px rgba(0,0,0,0.2);
+    }
+
+    .back-btn {
+      background: rgba(255, 255, 255, 0.2);
+      color: white;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      border-radius: 8px;
+      padding: 10px 20px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 600;
+      transition: all 0.3s;
+    }
+
+    .back-btn:hover {
+      background: rgba(255, 255, 255, 0.3);
     }
 
     .main-grid {
@@ -392,7 +413,10 @@
 </head>
 <body>
   <div class="container">
-    <h1>🚀 LXP 自动化工具</h1>
+    <div class="header">
+      <h1>🚀 LXP 自动化工具</h1>
+      <button class="back-btn" onclick="goBack()">← 返回工具选择</button>
+    </div>
     
     <div class="main-grid">
       <!-- 左侧配置面板 -->
@@ -475,5 +499,10 @@
   </div>
 
   <script src="renderer.js"></script>
+  <script>
+    function goBack() {
+      window.location.href = 'tool-selection.html';
+    }
+  </script>
 </body>
 </html>
