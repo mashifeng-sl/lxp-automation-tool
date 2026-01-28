@@ -292,8 +292,23 @@ async function startProcessing() {
   if (missingOrders.length > 0) {
     const missingList = missingOrders.slice(0, 10).join('\n');
     const moreText = missingOrders.length > 10 ? `\n... 还有 ${missingOrders.length - 10} 个订单` : '';
-    alert(`以下订单在文件夹中找不到对应的文件:\n\n${missingList}${moreText}\n\n请检查文件夹中的文件命名是否正确！`);
-    return;
+    const userChoice = confirm(
+      `⚠️ 发现 ${missingOrders.length} 个订单在文件夹中找不到对应的文件:\n\n${missingList}${moreText}\n\n` +
+      `这些订单将会被跳过，无法上传文件。\n\n` +
+      `点击"确定"忽略并继续执行\n` +
+      `点击"取消"停止执行并检查文件`
+    );
+    
+    if (!userChoice) {
+      // 用户选择取消，停止执行
+      return;
+    }
+    
+    // 用户选择继续，记录警告信息
+    addLog('warning', `⚠️ 检测到 ${missingOrders.length} 个订单缺少文件，用户选择继续执行`);
+    missingOrders.forEach(orderNum => {
+      addLog('warning', `  - 订单 ${orderNum} 没有对应的文件`);
+    });
   }
   
   // 切换到日志标签

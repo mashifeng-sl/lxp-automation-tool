@@ -6,6 +6,8 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 const { CookieJar } = require('tough-cookie');
 const { wrapper } = require('axios-cookiejar-support');
+const fs = require('fs');
+const path = require('path');
 
 /**
  * 日志工具类
@@ -67,11 +69,33 @@ class ICodentAutomation {
     this.viewStateGenerator = null;
     this.eventValidation = null;
     this.progressCallback = null;
+    this.challengeCallback = null; // Cloudflare 人机验证回调
+    
+    // 调试：保存所有响应到用户文档目录
+    this.debugCounter = 0;
+    // 使用用户文档目录，避免权限问题
+    const userHome = process.env.USERPROFILE || process.env.HOME || '.';
+    this.debugDir = path.join(userHome, 'Documents', 'lxp-automation-debug');
+    this.enableDebug = true; // 启用调试模式
+    
+    // 确保 debug 目录存在
+    if (this.enableDebug) {
+      try {
+        if (!fs.existsSync(this.debugDir)) {
+          fs.mkdirSync(this.debugDir, { recursive: true });
+        }
+        Logger.info(`调试文件将保存到: ${this.debugDir}`);
+      } catch (e) {
+        Logger.warning(`无法创建调试目录: ${e.message}`);
+        this.enableDebug = false;
+      }
+    }
 
     // 为每个实例创建独立的 cookie jar 和 http client
     this.jar = new CookieJar();
     this.client = wrapper(axios.create({
       jar: this.jar,
+      withCredentials: true, // 确保发送 cookies
       timeout: 30000,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -85,6 +109,215 @@ class ICodentAutomation {
 
   setProgressCallback(callback) {
     this.progressCallback = callback;
+  }
+
+  /**
+   * 设置 Cloudflare 人机验证回调
+   * @param {Function} callback - 回调函数，接收 baseUrl，返回 Promise<cookies[]>
+   */
+  setChallengeCallback(callback) {
+    this.challengeCallback = callback;
+  }
+
+  /**
+   * 保存响应内容到调试文件
+   * @param {string} pageName - 页面名称（如 login_page, orders_page, search_result）
+   * @param {object} response - axios 响应对象
+   */
+  saveDebugResponse(pageName, response) {
+    if (!this.enableDebug) return;
+    
+    try {
+      this.debugCounter++;
+      const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const status = response.status || 'unknown';
+      const filename = `debug_${this.debugCounter}_${pageName}_${timestamp}_status${status}.html`;
+      const filepath = path.join(this.debugDir, filename);
+      
+      // 构建调试信息头
+      const headers = response.headers || {};
+      const debugHeader = `<!-- DEBUG FILE #${this.debugCounter} -->
+<!-- Page: ${pageName} -->
+<!-- Status: ${status} -->
+<!-- Timestamp: ${new Date().toISOString()} -->
+<!-- URL: ${response.config?.url || 'unknown'} -->
+<!-- Headers: ${JSON.stringify(headers, null, 2)} -->
+<!-- ===== RESPONSE BODY BELOW ===== -->
+
+`;
+      
+      const content = debugHeader + (response.data || '');
+      
+      // 确保目录存在后写入文件
+      if (!fs.existsSync(this.debugDir)) {
+        fs.mkdirSync(this.debugDir, { recursive: true });
+      }
+      fs.writeFileSync(filepath, content, 'utf8');
+      
+      Logger.info(`[DEBUG] 已保存响应到: ${filename} (${content.length} 字节)`);
+      
+      // 检查是否可能是挑战页面
+      const data = response.data || '';
+      if (typeof data === 'string') {
+        if (data.includes('cf-') || data.includes('challenge') || data.includes('Cloudflare')) {
+          Logger.warning(`[DEBUG] ⚠ 文件 ${filename} 可能包含 Cloudflare 挑战内容!`);
+        }
+        if (!data.includes('__VIEWSTATE')) {
+          Logger.warning(`[DEBUG] ⚠ 文件 ${filename} 没有 __VIEWSTATE，可能不是正常的 ASP.NET 页面!`);
+        }
+      }
+    } catch (error) {
+      Logger.error(`[DEBUG] 保存调试文件失败: ${error.message}`);
+    }
+  }
+
+  /**
+   * 检测响应是否为 Cloudflare 挑战页面
+   */
+  isCloudflareChallenge(response) {
+    const status = response.status;
+    const data = response.data || '';
+    const headers = response.headers || {};
+
+    // 调试：打印响应信息
+    Logger.info(`[DEBUG] 检查响应 - 状态码: ${status}, server: ${headers['server']}, cf-mitigated: ${headers['cf-mitigated']}`);
+
+    // 检查响应头（不限状态码）
+    if (headers['cf-mitigated'] === 'challenge') {
+      Logger.warning('检测到 Cloudflare 挑战 (cf-mitigated header)');
+      return true;
+    }
+
+    // 检查响应内容中的 Cloudflare 挑战特征（不限状态码，因为有时返回 200）
+    if (typeof data === 'string') {
+      // Cloudflare Turnstile 和传统挑战的特征
+      const challengePatterns = [
+        'Just a moment',           // Cloudflare 等待页面
+        'cf-challenge',            // Cloudflare 挑战标识
+        '_cf_chl_opt',             // Cloudflare 挑战选项
+        'cf-turnstile',            // Cloudflare Turnstile
+        'challenges.cloudflare.com', // Cloudflare 挑战域名
+        'cdn-cgi/challenge-platform', // 挑战平台路径
+        '确认您是真人',              // 中文验证提示
+        'Verify you are human',    // 英文验证提示
+        'Please wait while we verify', // 验证等待提示
+        'Checking your browser',   // 浏览器检查提示
+        'ray_id',                  // Cloudflare Ray ID（在挑战页面常见）
+        'Enable JavaScript and cookies', // JavaScript 提示
+        'Access denied',           // 访问被拒绝
+        'Sorry, you have been blocked', // 被阻止
+      ];
+
+      for (const pattern of challengePatterns) {
+        if (data.includes(pattern)) {
+          Logger.warning(`检测到 Cloudflare 挑战 (匹配: ${pattern})`);
+          return true;
+        }
+      }
+
+      // 额外检查：如果页面没有正常的 ASP.NET 表单元素，可能是挑战页面
+      if (headers['server'] === 'cloudflare' && 
+          !data.includes('__VIEWSTATE') && 
+          !data.includes('aspx')) {
+        Logger.warning('检测到疑似 Cloudflare 挑战 (缺少 ASP.NET 表单元素)');
+        return true;
+      }
+      
+      // 检查是否是空页面或非常短的页面（可能是挑战重定向）
+      if (headers['server'] === 'cloudflare' && data.length < 500 && !data.includes('__VIEWSTATE')) {
+        Logger.warning(`检测到疑似 Cloudflare 挑战 (响应过短: ${data.length} 字节)`);
+        return true;
+      }
+    }
+
+    // 检查典型的挑战状态码
+    if (status === 403 || status === 503) {
+      if (headers['server'] === 'cloudflare') {
+        Logger.warning(`检测到 Cloudflare 挑战 (状态码: ${status})`);
+        return true;
+      }
+    }
+    
+    // 检查 401 未授权（某些 Cloudflare 配置会返回这个）
+    if (status === 401 && headers['server'] === 'cloudflare') {
+      Logger.warning(`检测到 Cloudflare 挑战 (状态码: ${status})`);
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * 处理 Cloudflare 挑战 - 调用回调让用户完成人机验证
+   */
+  async handleCloudflareChallenge() {
+    if (!this.challengeCallback) {
+      throw new Error('检测到 Cloudflare 人机验证，但未设置验证回调');
+    }
+
+    Logger.warning('检测到 Cloudflare 人机验证，正在打开验证窗口...');
+    
+    // 调用回调，获取验证后的 cookies
+    const cookies = await this.challengeCallback(this.baseUrl, this.config.username, this.config.password);
+    
+    if (!cookies || cookies.length === 0) {
+      throw new Error('人机验证失败或被取消');
+    }
+
+    Logger.info(`获取到 ${cookies.length} 个 cookies，开始注入...`);
+    
+    // 将 cookies 注入到 jar 中
+    let injectedCount = 0;
+    for (const cookie of cookies) {
+      try {
+        // 构建完整的 cookie 字符串，包含所有属性
+        const domain = cookie.domain || new URL(this.baseUrl).hostname;
+        const path = cookie.path || '/';
+        const secure = cookie.secure ? '; Secure' : '';
+        const httpOnly = cookie.httpOnly ? '; HttpOnly' : '';
+        
+        // 使用 tough-cookie 格式
+        const cookieString = `${cookie.name}=${cookie.value}; Domain=${domain}; Path=${path}${secure}${httpOnly}`;
+        
+        await this.jar.setCookie(cookieString, this.baseUrl);
+        Logger.info(`  ✓ 注入 cookie: ${cookie.name} (domain: ${domain})`);
+        injectedCount++;
+      } catch (err) {
+        Logger.warning(`  × 注入 cookie 失败: ${cookie.name} - ${err.message}`);
+      }
+    }
+
+    // 验证关键 cookies 是否存在
+    const cfClearance = cookies.find(c => c.name === 'cf_clearance');
+    if (cfClearance) {
+      Logger.success(`✓ 找到 cf_clearance cookie: ${cfClearance.value.substring(0, 30)}...`);
+    } else {
+      Logger.warning('⚠ 未找到 cf_clearance cookie，验证可能未完成');
+    }
+
+    Logger.success(`✓ 人机验证通过，成功注入 ${injectedCount}/${cookies.length} 个 cookies`);
+    
+    // 验证 cookies 是否正确注入到 jar 中
+    await this.debugPrintCookies();
+    
+    return true;
+  }
+  
+  /**
+   * 调试：打印当前 cookie jar 中的所有 cookies
+   */
+  async debugPrintCookies() {
+    try {
+      const cookies = await this.jar.getCookies(this.baseUrl);
+      Logger.info(`[DEBUG] Cookie Jar 中的 cookies (${this.baseUrl}):`);
+      cookies.forEach(c => {
+        Logger.info(`  - ${c.key}=${c.value.substring(0, 30)}... (domain: ${c.domain}, path: ${c.path})`);
+      });
+      return cookies;
+    } catch (err) {
+      Logger.error(`[DEBUG] 获取 cookies 失败: ${err.message}`);
+      return [];
+    }
   }
 
   /**
@@ -150,7 +383,23 @@ class ICodentAutomation {
       // 1. 获取登录页面，提取 ViewState
       Logger.info('访问登录页面...');
       const loginUrl = `${this.baseUrl}/Login.aspx?ReturnUrl=%2fDashboard.aspx`;
-      const loginPageResponse = await this.client.get(loginUrl);
+      let loginPageResponse = await this.client.get(loginUrl);
+      
+      // 保存调试响应（临时开启用于诊断问题）
+      this.saveDebugResponse('login_page', loginPageResponse);
+
+      // 检测 Cloudflare 挑战
+      if (this.isCloudflareChallenge(loginPageResponse)) {
+        await this.handleCloudflareChallenge();
+        // 重新获取登录页面
+        loginPageResponse = await this.client.get(loginUrl);
+        
+        // 如果仍然是挑战页面，说明验证失败
+        if (this.isCloudflareChallenge(loginPageResponse)) {
+          throw new Error('Cloudflare 验证后仍无法访问，请重试');
+        }
+      }
+
       this.extractViewState(loginPageResponse.data);
 
       // 2. 分析登录页面，获取表单字段名称
@@ -167,8 +416,6 @@ class ICodentAutomation {
       if (!passwordField) {
         passwordField = 'ctl00$MainContent$txtPassword';
       }
-
-      Logger.info(`使用字段: 用户名=${usernameField}, 密码=${passwordField}`);
 
       // 3. 构建登录请求数据（ASP.NET 表单）
       // 找到登录按钮的 name 属性
@@ -190,7 +437,7 @@ class ICodentAutomation {
 
       // 4. 提交登录请求
       Logger.info('提交登录请求...');
-      const loginResponse = await this.client.post(loginUrl, formData.toString(), {
+      let loginResponse = await this.client.post(loginUrl, formData.toString(), {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'Referer': loginUrl,
@@ -199,34 +446,113 @@ class ICodentAutomation {
         maxRedirects: 5,
         validateStatus: () => true // 接受所有状态码
       });
+      
+      // 保存调试响应（临时开启用于诊断问题）
+      this.saveDebugResponse('login_response', loginResponse);
 
-      // 5. 检查是否登录成功
+      // 检测登录响应是否触发 Cloudflare 挑战
+      if (this.isCloudflareChallenge(loginResponse)) {
+        Logger.warning('登录请求触发 Cloudflare 挑战');
+        await this.handleCloudflareChallenge();
+        
+        // 验证窗口已完成登录（包括处理 Cloudflare 挑战）
+        // 检查是否获取到了认证 cookie
+        const cookies = await this.jar.getCookies(this.baseUrl);
+        const hasAuthCookie = cookies.some(c => 
+          c.key === '.ASPXAUTH' || 
+          c.key.toLowerCase().includes('auth') ||
+          c.key === '.AspNetCore.Cookies'
+        );
+        
+        if (hasAuthCookie) {
+          Logger.success('✓ 通过验证窗口登录成功（已获取认证 cookie）');
+          return true;
+        }
+        
+        // 如果没有认证 cookie，尝试访问 Orders 页面验证
+        Logger.info('验证窗口已处理登录，检查登录状态...');
+        const ordersResponse = await this.client.get(`${this.baseUrl}/Orders.aspx`, {
+          maxRedirects: 5,
+          validateStatus: () => true
+        });
+        
+        const ordersUrl = ordersResponse.request?.res?.responseUrl || '';
+        
+        // 如果被重定向回登录页，说明登录失败
+        if (ordersUrl.toLowerCase().includes('login')) {
+          throw new Error('验证窗口登录失败，请检查用户名密码');
+        }
+        
+        // 如果能访问 Orders 页面，说明登录成功
+        if (ordersResponse.status === 200) {
+          Logger.success('✓ 通过验证窗口登录成功');
+          return true;
+        }
+        
+        // 如果是 Cloudflare 挑战，可能需要重试
+        if (this.isCloudflareChallenge(ordersResponse)) {
+          Logger.warning('后续请求仍触发 Cloudflare，但已有认证 cookie，继续尝试...');
+          return true; // 尝试继续，后续请求可能会成功
+        }
+        
+        throw new Error('验证窗口登录状态未知');
+      }
+
+      // 5. 检查是否登录成功 - 使用多重验证
       const finalUrl = loginResponse.request?.res?.responseUrl || loginResponse.config?.url || '';
       const responseText = loginResponse.data || '';
+      const finalUrlPath = new URL(finalUrl).pathname.toLowerCase();
 
-      Logger.info(`登录响应状态: ${loginResponse.status}`);
-      Logger.info(`最终 URL: ${finalUrl}`);
+      Logger.info(`登录后 URL: ${finalUrl}`);
 
-      // 检查是否跳转到 Dashboard 或其他非登录页面
-      if (finalUrl.toLowerCase().includes('dashboard') ||
-        (!finalUrl.toLowerCase().includes('login') && loginResponse.status === 200)) {
-        Logger.success('✓ 登录成功');
+      // 方法1: URL 判断 - 最可靠
+      // 登录成功后 ASP.NET 会重定向离开 Login.aspx
+      const isStillOnLoginPage = finalUrlPath.includes('login');
+      
+      if (!isStillOnLoginPage) {
+        // URL 已经离开登录页 = 登录成功
+        Logger.success(`✓ 登录成功 (已跳转到: ${finalUrlPath})`);
         return true;
       }
 
-      // 检查响应内容是否包含登录失败的提示
-      const hasError = responseText.includes('Invalid') ||
-        responseText.includes('incorrect') ||
-        responseText.includes('failed') ||
-        responseText.includes('错误');
-
-      if (hasError || finalUrl.toLowerCase().includes('login')) {
-        Logger.error('× 登录失败：用户名或密码错误');
-        throw new Error('登录失败：用户名或密码错误');
+      // 方法2: Cookie 判断 - 检查是否有认证 cookie
+      const cookies = await this.cookieJar.getCookies(this.baseUrl);
+      const hasAuthCookie = cookies.some(c => 
+        c.key === '.ASPXAUTH' || 
+        c.key.toLowerCase().includes('auth') ||
+        c.key.toLowerCase().includes('session')
+      );
+      
+      if (hasAuthCookie && !isStillOnLoginPage) {
+        Logger.success('✓ 登录成功 (检测到认证 Cookie)');
+        return true;
       }
 
-      Logger.success('✓ 登录成功');
-      return true;
+      // 如果仍在登录页，说明登录失败
+      // 尝试从页面提取具体错误信息
+      let errorMessage = '用户名或密码错误';
+      
+      // 使用 cheerio 提取错误信息
+      const $response = cheerio.load(responseText);
+      const errorSelectors = [
+        '#errorLabel',           // ASP.NET 常见错误标签
+        '.error-message',
+        '.alert-danger',
+        '.validation-summary-errors',
+        '[id*="error"]',
+        '[class*="error"]'
+      ];
+      
+      for (const selector of errorSelectors) {
+        const errorText = $response(selector).text().trim();
+        if (errorText && errorText.length > 0 && errorText.length < 200) {
+          errorMessage = errorText;
+          break;
+        }
+      }
+
+      Logger.error(`× 登录失败：${errorMessage}`);
+      throw new Error(`登录失败：${errorMessage}`);
 
     } catch (error) {
       if (error.message.includes('登录失败')) {
@@ -243,7 +569,21 @@ class ICodentAutomation {
   async getOrdersPage() {
     Logger.info('访问 Orders 页面...');
     const ordersUrl = `${this.baseUrl}/Orders.aspx`;
-    const response = await this.client.get(ordersUrl);
+    let response = await this.client.get(ordersUrl, { validateStatus: () => true });
+    
+    // 保存调试响应
+    // this.saveDebugResponse('orders_page', response);
+
+    // 检测 Cloudflare 挑战
+    if (this.isCloudflareChallenge(response)) {
+      await this.handleCloudflareChallenge();
+      // 重试请求
+      response = await this.client.get(ordersUrl, { validateStatus: () => true });
+      if (this.isCloudflareChallenge(response)) {
+        throw new Error('Cloudflare 验证后仍然被拦截');
+      }
+    }
+
     this.extractViewState(response.data);
 
     // 提取并保存 TSM 字段的值（从初次加载的页面）
@@ -267,7 +607,6 @@ class ICodentAutomation {
       }
     }
 
-    Logger.info(`TSM 字段缓存: ${this.cachedTsmValue.length} 字节`);
     Logger.success(`✓ Orders 页面响应状态: ${response.status}`);
     return response.data;
   }
@@ -289,6 +628,10 @@ class ICodentAutomation {
       // 重新加载页面以获取最新的表单字段
       const pageResponse = await this.client.get(ordersUrl);
       const pageHtml = pageResponse.data;
+      
+      // 保存调试响应
+      // this.saveDebugResponse(`search_pre_${orderNumber}`, pageResponse);
+      
       this.extractViewState(pageHtml);
 
       const $ = cheerio.load(pageHtml);
@@ -308,8 +651,6 @@ class ICodentAutomation {
       if (!searchField) {
         searchField = 'ctl00$contentPlaceHolder$searchTextBox';
       }
-
-      Logger.info(`搜索字段: ${searchField}`);
 
       // 查找搜索按钮 - 优先查找 <a> 标签的搜索按钮
       let searchButtonId = null;
@@ -356,14 +697,10 @@ class ICodentAutomation {
         Logger.warning('未找到搜索字段，可能导致搜索失败');
       }
 
-      Logger.info(`将触发按钮: ${searchButtonId || 'ctl00$contentPlaceHolder$searchButton'}`);
-      Logger.info(`搜索字段名: ${searchField}`);
-      Logger.info(`提交搜索请求，订单号: ${orderNumber}`);
-      Logger.info(`请求URL: ${ordersUrl}`);
-      Logger.info(`表单数据: ${formData.toString()}`);
+      Logger.info(`搜索订单: ${orderNumber}`);
 
       // 提交搜索请求
-      const searchResponse = await this.client.post(ordersUrl, formData.toString(), {
+      let searchResponse = await this.client.post(ordersUrl, formData.toString(), {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
           'Referer': ordersUrl,
@@ -371,9 +708,28 @@ class ICodentAutomation {
         },
         validateStatus: () => true
       });
+      
+      // 保存调试响应
+      // this.saveDebugResponse(`search_result_${orderNumber}`, searchResponse);
 
-      Logger.info(`响应状态码: ${searchResponse.status}`);
-      Logger.info(`响应URL: ${searchResponse.request?.res?.responseUrl || ordersUrl}`);
+      // 检测 Cloudflare 挑战
+      if (this.isCloudflareChallenge(searchResponse)) {
+        Logger.warning('搜索请求触发 Cloudflare 挑战');
+        await this.handleCloudflareChallenge();
+        // 重新获取页面并重试搜索
+        await this.getOrdersPage();
+        searchResponse = await this.client.post(ordersUrl, formData.toString(), {
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Referer': ordersUrl,
+            'Origin': this.baseUrl
+          },
+          validateStatus: () => true
+        });
+        if (this.isCloudflareChallenge(searchResponse)) {
+          throw new Error('Cloudflare 验证后搜索仍然被拦截');
+        }
+      }
 
       // 更新 ViewState
       this.extractViewState(searchResponse.data);
@@ -410,7 +766,6 @@ class ICodentAutomation {
     // 检查是否明确显示"无记录"
     const bodyText = $('body').text();
     if (bodyText.includes('No records found') || bodyText.includes('No results found')) {
-      Logger.info('页面明确显示"No records found"');
       return false;
     }
 
@@ -447,12 +802,8 @@ class ICodentAutomation {
       }
     });
 
-    Logger.info(`已检查 ${checkedRows} 行表格数据`);
-
-    // 方法2: 如果没找到，在整个页面中查找（但要排除搜索框本身）
+    // 如果没找到，在整个页面中查找（但要排除搜索框本身）
     if (!found) {
-      Logger.info('在表格中未找到，尝试全局搜索...');
-
       // 查找所有包含订单号的文本节点
       $('*').each((i, el) => {
         const $el = $(el);
@@ -473,14 +824,12 @@ class ICodentAutomation {
         }).text().trim();
 
         if (text === orderNumber || text === orderNumber.toString()) {
-          Logger.info(`✓ 在元素 <${el.name}> 中找到订单号: "${text}"`);
           found = true;
           return false;
         }
       });
     }
 
-    Logger.info(`订单搜索最终结果: ${found ? '找到' : '未找到'}`);
     return found;
   }
 
@@ -496,8 +845,6 @@ class ICodentAutomation {
 
       // 使用搜索结果页面的 HTML 进行所有操作
       const $ = cheerio.load(searchResultHtml);
-
-      Logger.info(`[DEBUG] 使用搜索结果页面进行标记 (HTML长度: ${searchResultHtml.length} 字符)`);
 
       // 从搜索结果页面提取 ViewState - 这个 ViewState 与表单数据匹配
       const searchViewState = $('#__VIEWSTATE').val();
@@ -572,15 +919,9 @@ class ICodentAutomation {
       }
 
       const actionButtonId = 'ctl00$contentPlaceHolder$actionButton';
-      Logger.info(`找到 actionButton: ${actionButtonId}`);
 
       // 步骤3: 构建表单数据 - 必须按正确顺序添加字段（ASP.NET 对顺序敏感）
       const formData = new URLSearchParams();
-
-      // DEBUG: 输出即将使用的 ViewState 信息
-      Logger.info(`[DEBUG] 准备提交的 ViewState 前100字符: ${searchViewState.substring(0, 100)}`);
-      Logger.info(`[DEBUG] 准备提交的 ViewState 长度: ${searchViewState.length}`);
-      Logger.info(`[DEBUG] 准备提交的 EventValidation 长度: ${searchEventValidation.length}`);
 
       // 3.1: 先添加浏览器常见的前置隐藏字段
       const lastFocusInput = $('input[name="__LASTFOCUS"]');
@@ -609,7 +950,6 @@ class ICodentAutomation {
 
       // 3.4: 添加 actionButtonCommandArgument(关键:在复选框之前!)
       formData.append('actionButtonCommandArgument', 'MarkAsComplete');
-      Logger.info('设置 actionButtonCommandArgument = MarkAsComplete');
 
       // 3.5: 添加复选框值 - ASP.NET需要:首行checkbox + 订单行checkbox
       // 查找首行的checkbox (通常是 ctl02$ctl01)
@@ -622,7 +962,6 @@ class ICodentAutomation {
 
       // 添加订单所在行的checkbox
       formData.append(checkboxName, 'on');
-      Logger.info(`选中订单行复选框: ${checkboxName} = on`);
 
       // 3.6: 按浏览器顺序添加 ClientState 和其他字段
       const orderedFields = [
@@ -692,33 +1031,9 @@ class ICodentAutomation {
       for (const [key, value] of formData.entries()) {
         allFields.push(`${key}=${value.substring(0, 50)}${value.length > 50 ? '...' : ''}`);
       }
-      Logger.info(`📋 标记请求包含 ${allFields.length} 个字段:`);
-      allFields.forEach((field, index) => {
-        Logger.info(`  [${index + 1}] ${field}`);
-      });
+      Logger.info('提交标记请求...');
 
-      // 打印详细的请求信息
-      Logger.info('=====================================');
-      Logger.info('📤 标记请求完整详细信息:');
-      Logger.info(`🔗 请求URL: ${ordersUrl}`);
-      Logger.info(`📝 请求方法: POST`);
-      Logger.info('=====================================');
-
-      // 获取并打印当前的 cookies（完整）
-      const cookies = await this.jar.getCookies(ordersUrl);
-      Logger.info(`🍪 Cookies (${cookies.length} 个):`);
-      cookies.forEach((cookie, index) => {
-        Logger.info(`   [${index + 1}] ${cookie.key}:`);
-        Logger.info(`       值: ${cookie.value}`);
-        Logger.info(`       域: ${cookie.domain}`);
-        Logger.info(`       路径: ${cookie.path}`);
-        Logger.info(`       过期: ${cookie.expires || '会话'}`);
-        Logger.info(`       HttpOnly: ${cookie.httpOnly}`);
-        Logger.info(`       Secure: ${cookie.secure}`);
-      });
-      Logger.info('-------------------------------------');
-
-      // 打印请求头（完整）
+      // 提交请求
       const requestHeaders = {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Referer': ordersUrl,
@@ -727,41 +1042,11 @@ class ICodentAutomation {
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       };
-      Logger.info('📋 请求头 (Headers):');
-      Object.entries(requestHeaders).forEach(([key, value]) => {
-        Logger.info(`   ${key}: ${value}`);
-      });
-      Logger.info('-------------------------------------');
-
-      // 打印完整的表单数据
-      Logger.info(`📦 表单数据 (共 ${allFields.length} 个字段):`);
-      for (const [key, value] of formData.entries()) {
-        const displayValue = value.length > 100 ? `${value.substring(0, 100)}... (长度: ${value.length})` : value;
-        Logger.info(`   ${key}:`);
-        Logger.info(`       ${displayValue}`);
-      }
-      Logger.info('-------------------------------------');
-
-      // 打印完整的 POST body（URL编码格式）
-      const postBody = formData.toString();
-      Logger.info(`📤 完整 POST Body (${postBody.length} 字节):`);
-      if (postBody.length > 2000) {
-        Logger.info(`   ${postBody.substring(0, 2000)}...`);
-        Logger.info(`   [省略剩余 ${postBody.length - 2000} 字节]`);
-      } else {
-        Logger.info(`   ${postBody}`);
-      }
-      Logger.info('=====================================');
-
-      Logger.info('提交标记请求...');
-
-      // 提交请求
+      
       const response = await this.client.post(ordersUrl, formData.toString(), {
         headers: requestHeaders,
         validateStatus: () => true
       });
-
-      Logger.info(`标记响应状态码: ${response.status}`);
 
       // 更新 ViewState
       this.extractViewState(response.data);
@@ -843,8 +1128,6 @@ class ICodentAutomation {
       const searchBox = $('input[name*="searchTextBox"]');
       const searchBoxName = searchBox.attr('name') || 'ctl00$contentPlaceHolder$searchTextBox';
 
-      Logger.info(`使用搜索框字段: ${searchBoxName}`);
-
       // 构建搜索请求
       const formData = new URLSearchParams();
       formData.append('__EVENTTARGET', 'ctl00$contentPlaceHolder$searchButton'); // 触发搜索按钮
@@ -885,14 +1168,6 @@ class ICodentAutomation {
         return text.includes(orderNumber);
       });
       const hasOrderTitle = orderTitle.length > 0;
-      
-      Logger.info(`[DEBUG] 订单号在页面中: ${hasOrderNumber}`);
-      Logger.info(`[DEBUG] Attach a file 按钮: ${hasAttachButton}`);
-      Logger.info(`[DEBUG] 订单标题: ${hasOrderTitle}`);
-      
-      if (hasOrderTitle) {
-        Logger.info(`[DEBUG] 找到订单标题: ${orderTitle.first().text().trim()}`);
-      }
 
       // 综合判断：只要订单号出现在页面中，就认为找到了
       if (hasOrderNumber || hasAttachButton || hasOrderTitle) {
@@ -913,27 +1188,22 @@ class ICodentAutomation {
           const element = $result(selector);
           if (element.length > 0) {
             const value = element.val() || element.attr('value');
-            Logger.info(`[DEBUG] 找到元素 ${selector}, 值长度: ${value ? value.length : 0}`);
             if (value && value.length > 0) {
               rcuConfigurationData = value;
-              Logger.success(`[DEBUG] 从 ${selector} 提取到 ClientState (长度: ${rcuConfigurationData.length})`);
               break;
             }
           }
         }
         
-        // 方法2: 从页面中查找所有 input，打印出来看看
+        // 方法2: 从页面中查找所有 input
         if (!rcuConfigurationData) {
-          Logger.info(`[DEBUG] 列出页面中所有 hidden input:`);
           $result('input[type="hidden"]').each((i, input) => {
             const id = $result(input).attr('id') || 'no-id';
             const name = $result(input).attr('name') || 'no-name';
             const value = $result(input).val() || '';
             if (id.includes('cloud') || id.includes('upload') || id.includes('Client') || name.includes('cloud') || name.includes('upload')) {
-              Logger.info(`[DEBUG]   - id="${id}", name="${name}", value长度=${value.length}`);
               if (value.length > 100) {
                 rcuConfigurationData = value;
-                Logger.success(`[DEBUG] 从 ${id} 提取到长配置数据`);
               }
             }
           });
@@ -941,7 +1211,6 @@ class ICodentAutomation {
         
         // 方法3: 从 script 中提取 (查找 _encryptedConfiguration 字段)
         if (!rcuConfigurationData) {
-          Logger.info(`[DEBUG] 尝试从脚本中提取 _encryptedConfiguration...`);
           const scripts = $result('script');
           scripts.each((i, script) => {
             const scriptContent = $result(script).html() || '';
@@ -951,7 +1220,6 @@ class ICodentAutomation {
             const encryptedConfigMatch = scriptContent.match(/"_encryptedConfiguration"\s*:\s*"([^"]{100,})"/);
             if (encryptedConfigMatch && encryptedConfigMatch[1]) {
               rcuConfigurationData = encryptedConfigMatch[1];
-              Logger.success(`[DEBUG] 从 _encryptedConfiguration 提取到配置数据 (长度: ${rcuConfigurationData.length})`);
               return false; // 停止迭代
             }
             
@@ -966,7 +1234,6 @@ class ICodentAutomation {
               const match = scriptContent.match(pattern);
               if (match && match[1]) {
                 rcuConfigurationData = match[1];
-                Logger.success(`[DEBUG] 从脚本中提取到 ClientState (长度: ${rcuConfigurationData.length})`);
                 return false; // 停止迭代
               }
             }
@@ -974,8 +1241,7 @@ class ICodentAutomation {
         }
         
         if (!rcuConfigurationData) {
-          Logger.warning(`[WARNING] 未找到 RadCloudUpload ClientState，上传可能会失败`);
-          Logger.warning(`[WARNING] 请检查 ${debugSearchFile} 文件，手动查找 ClientState`);
+          Logger.warning(`未找到上传配置数据，上传可能失败`);
         }
         
         return { success: true, html: searchResponse.data, rcuConfigurationData };
@@ -1027,9 +1293,8 @@ class ICodentAutomation {
         // 1. 添加 rcuConfigurationData (RadCloudUpload ClientState)
         if (rcuConfigurationData) {
           form.append('rcuConfigurationData', rcuConfigurationData);
-          Logger.info(`[DEBUG] 已添加 rcuConfigurationData (长度: ${rcuConfigurationData.length})`);
         } else {
-          Logger.warning(`[WARNING] 没有 rcuConfigurationData，上传可能失败`);
+          Logger.warning(`缺少上传配置数据，上传可能失败`);
         }
         
         // 2. 添加文件
@@ -1049,9 +1314,8 @@ class ICodentAutomation {
           PartEtags: []
         };
         form.append('rcuPostData', JSON.stringify(rcuPostData));
-        Logger.info(`[DEBUG] 已添加 rcuPostData: ${JSON.stringify(rcuPostData)}`);
 
-        Logger.info(`上传文件到: ${uploadUrl}`);
+        Logger.info(`上传文件到云存储...`);
         Logger.info(`文件名: ${fileName}, 类型: ${this.getContentType(fileName)}`);
         Logger.info(`关联订单: ${orderNumber}`);
 
@@ -1072,9 +1336,6 @@ class ICodentAutomation {
 
         // 解析响应，获取云存储的 keyName
         const uploadResult = uploadResponse.data;
-
-        Logger.info(`上传响应状态码: ${uploadResponse.status}`);
-        Logger.info(`上传响应类型: ${typeof uploadResult}`);
         
         // 检查是否返回了错误页面
         if (typeof uploadResult === 'string' && uploadResult.includes('An error has occurred')) {
@@ -1099,7 +1360,7 @@ class ICodentAutomation {
         }
 
         if (keyName) {
-          Logger.success(`✓ 文件上传成功 (尝试 ${attempt}/${maxRetries}): ${fileName}, KeyName: ${keyName}`);
+          Logger.success(`✓ 文件上传成功: ${fileName}`);
           return {
             success: true,
             keyName,
@@ -1108,12 +1369,12 @@ class ICodentAutomation {
             contentLength: fileStats.size
           };
         } else {
-          Logger.info(`上传响应内容: ${JSON.stringify(uploadResult)}`);
+          Logger.info(`上传响应: ${JSON.stringify(uploadResult)}`);
           throw new Error('上传响应中未找到 KeyName');
         }
 
       } catch (error) {
-        Logger.error(`文件上传失败 (尝试 ${attempt}/${maxRetries}): ${error.message}`);
+        Logger.error(`文件上传失败 (第 ${attempt}/${maxRetries} 次): ${error.message}`);
 
         if (attempt === maxRetries) {
           throw new Error(`文件上传失败，已重试 ${maxRetries} 次: ${error.message}`);
@@ -1151,26 +1412,22 @@ class ICodentAutomation {
    * 将上传的文件附加到订单
    * @param {string} orderNumber - 订单号
    * @param {object} uploadInfo - 上传文件的信息 (keyName, fileName, contentType, contentLength)
+   * @param {string} searchHtml - 搜索订单后的页面HTML（避免重复搜索）
    * @param {number} maxRetries - 最大重试次数
    */
-  async attachFileToOrder(orderNumber, uploadInfo, maxRetries = 3) {
+  async attachFileToOrder(orderNumber, uploadInfo, searchHtml, maxRetries = 3) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        Logger.info(`附加文件到订单 ${orderNumber} (尝试 ${attempt}/${maxRetries})`);
+        Logger.info(`附加文件到订单 ${orderNumber}`);
 
         const filesUrl = `${this.baseUrl}/Files.aspx`;
 
-        // 重新加载页面并搜索订单
-        const searchResponse = await this.searchOrderInFiles(orderNumber);
+        // 使用已有的搜索结果页面，不需要重新搜索
+        const $beforePage = cheerio.load(searchHtml);
         
         // 记录附加前的文件数量
-        const $beforePage = cheerio.load(searchResponse.html);
-        
-        // 文件列表在 RadGrid 的表格行中，每行的 id 格式为 ctl00_contentPlaceHolder_fileUploadControl_fileGridView_ctl00__0, __1, __2...
-        // 或者查找包含文件查看器链接的行
         const beforeFileRows = $beforePage('tr[id*="fileGridView_ctl00__"]');
         const beforeFileCount = beforeFileRows.length;
-        Logger.info(`[DEBUG] 附加前文件数量: ${beforeFileCount}`);
 
         // 构建 CloudUpload ClientState
         const cloudUploadState = {
@@ -1239,24 +1496,18 @@ class ICodentAutomation {
         // 检查文件列表 - 比较附加前后的文件数量
         const afterFileRows = $result('tr[id*="fileGridView_ctl00__"]');
         const afterFileCount = afterFileRows.length;
-        Logger.info(`[DEBUG] 附加后文件数量: ${afterFileCount}`);
         
         // 验证：文件数量是否增加
         if (afterFileCount > beforeFileCount) {
-          Logger.success(`✓ 文件附加成功 (尝试 ${attempt}/${maxRetries}): ${uploadInfo.fileName}`);
-          Logger.success(`  文件数量从 ${beforeFileCount} 增加到 ${afterFileCount}`);
-          return { success: true, orderNumber, fileName: uploadInfo.fileName };
-        } else if (addResponse.status === 200 && !hasError) {
-          // 响应成功且没有错误信息，即使文件数量未变化也认为上传成功
-          Logger.success(`✓ 文件附加请求已提交，响应正常 (尝试 ${attempt}/${maxRetries})`);
-          Logger.info(`  文件数量: ${afterFileCount} (附加前: ${beforeFileCount})`);
+          Logger.success(`✓ 文件附加成功: ${uploadInfo.fileName}`);
           return { success: true, orderNumber, fileName: uploadInfo.fileName };
         } else {
+          // 严格验证：只有文件数量增加才认为成功
           throw new Error(`文件附加验证失败：文件数量未增加（附加前${beforeFileCount}个，附加后${afterFileCount}个）`);
         }
 
       } catch (error) {
-        Logger.error(`附加文件失败 (尝试 ${attempt}/${maxRetries}): ${error.message}`);
+        Logger.error(`附加文件失败 (第 ${attempt}/${maxRetries} 次): ${error.message}`);
 
         if (attempt === maxRetries) {
           return { success: false, orderNumber, message: `文件附加失败，已重试 ${maxRetries} 次: ${error.message}` };
@@ -1305,8 +1556,8 @@ class ICodentAutomation {
       const uploadInfo = await this.uploadFileToCloud(filePath, orderNumber, searchResult.rcuConfigurationData);
       await this.sleep(1000);
 
-      // 5. 将文件附加到订单
-      const attachResult = await this.attachFileToOrder(orderNumber, uploadInfo);
+      // 5. 将文件附加到订单（传入搜索结果页面，避免重复搜索）
+      const attachResult = await this.attachFileToOrder(orderNumber, uploadInfo, searchResult.html);
 
       if (attachResult.success) {
         Logger.success(`✓ 订单 ${orderNumber} 文件上传完成: ${uploadInfo.fileName}`);

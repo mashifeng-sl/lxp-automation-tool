@@ -1,6 +1,6 @@
 {
   "name": "lxp-automation-tool",
-  "version": "1.0.0",
+  "version": "1.0.20",
   "description": "LXP 自动化工具 - Bayshore Dental Studio Tracking Cases 批量处理",
   "main": "electron-main.cjs",
   "scripts": {
@@ -44,6 +44,9 @@
       "preload.cjs",
       "renderer.js",
       "index.html",
+      "tool-selection.html",
+      "icodent.html",
+      "icodent-renderer.js",
       "index.js",
       "automation-core.cjs",
       "icodent-automation.cjs",
